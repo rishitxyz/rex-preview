@@ -22,7 +22,7 @@ final class Panel: NSObject, WKNavigationDelegate {
   let id = blockID
   let session = sessionID
   let window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
-                             styleMask: .borderless, backing: .buffered, defer: false)
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
   let web: WKWebView
   var visible = false
   var lastFrame = NSRect.zero
@@ -45,17 +45,17 @@ final class Panel: NSObject, WKNavigationDelegate {
     super.init()
     web.navigationDelegate = self
     window.isReleasedWhenClosed = false
+    window.hidesOnDeactivate = false
     window.hasShadow = false
     window.backgroundColor = .clear
     window.isOpaque = false
-    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
     window.contentView = web
     web.wantsLayer = true
     web.layer?.masksToBounds = true
   }
 
   func focus() {
-    NSApp.activate(ignoringOtherApps: true)
     window.makeKey()
     window.makeFirstResponder(web)
   }
@@ -134,6 +134,15 @@ Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in
 }
 NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyUp, .scrollWheel]) { event in
   panel.snapshot.schedule()
+  return event
+}
+// Clicking the preview doesn't activate anything, so bring Rex forward if it's behind.
+NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+  if !Rex.isActive {
+    Rex.activate()
+    // Rex makes its own window key as it activates. Take the keyboard after that.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { if panel.visible { panel.focus() } }
+  }
   return event
 }
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in

@@ -47,6 +47,16 @@ func log(_ s: String) {
 enum Rex {
   static let queue = DispatchQueue(label: "rex-preview.rex", attributes: .concurrent)
 
+  static var isActive: Bool {
+    NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
+  }
+
+  static func activate() {
+    NSWorkspace.shared.runningApplications
+      .first { $0.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true && $0.activationPolicy == .regular }?
+      .activate()
+  }
+
   @discardableResult
   static func run(_ args: [String]) -> Data? {
     let p = Process()
@@ -78,7 +88,8 @@ enum Rex {
   }
 }
 
-final class OverlayWindow: NSWindow {
+// Takes the keyboard without deactivating Rex, so Rex keeps its focused look.
+final class OverlayWindow: NSPanel {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
 }
@@ -170,7 +181,13 @@ final class Tracker {
       guard frame.width > 200, frame.height > 200 else { continue }
       rex.append(RexWindow(number: n, name: w[kCGWindowName as String] as? String ?? "", bounds: frame))
     }
-    return (rex, order)
+    // Rex's popovers, such as the session switcher, are unnamed windows inside a
+    // Rex window. Leave them out, or the preview gets fitted into one.
+    let named = rex.contains { !$0.name.isEmpty }
+    let windows = rex.enumerated().filter { i, w in
+      !w.name.isEmpty || (!named && !rex[(i + 1)...].contains { $0.bounds.contains(w.bounds) })
+    }.map(\.element)
+    return (windows, order)
   }
 
   static func placement(of id: String, in view: [String: Any]) -> (rect: CGRect, floating: Bool)? {
@@ -219,9 +236,7 @@ final class Tracker {
   func tick() {
     let p = panel
     let (rexWins, order) = Tracker.rexWindows()
-    let front = NSWorkspace.shared.frontmostApplication
-    let rexActive = front?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
-    let previewActive = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    let rexActive = Rex.isActive
     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
 
     guard displayed, let v = view, let place = Tracker.placement(of: p.id, in: v) else { hide(p); return }
@@ -252,7 +267,7 @@ final class Tracker {
     let covered = order.prefix(iRex ?? 0).contains {
       $0.number != mine && $0.layer == 0 && $0.alpha > 0 && $0.bounds.intersects(frame)
     }
-    let floating = p.window.isKeyWindow || ((rexActive || previewActive) && !covered)
+    let floating = rexActive && !covered
     let level: NSWindow.Level = floating ? .floating : .normal
     let changed = p.window.level != level
     if changed { p.window.level = level }
@@ -261,12 +276,17 @@ final class Tracker {
     p.visible = true
     if p.pendingFocus {
       p.pendingFocus = false
-      p.focus()
+      if rexActive { p.focus() }
     }
 
     let isFocused = Tracker.focused(in: v) == p.id
     if isFocused && !p.focusedInRex && rexActive {
       p.focus()
+    } else if !isFocused && p.focusedInRex && p.window.isKeyWindow && rexActive {
+      // Rex moved focus to another pane. Rex is already active, so only taking
+      // the panel off screen gives its window the keyboard back.
+      p.window.orderOut(nil)
+      p.window.order(.above, relativeTo: rw.number)
     }
     p.focusedInRex = isFocused
   }
@@ -277,8 +297,7 @@ final class Tracker {
     windowSession = windowSession.filter { live.contains($0.key) }
     focusedSession = (RexChrome.value("lastFocusedSession") as? Data)
       .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["sessionID"] as? String
-    let rexActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
-    guard rexActive, let front = wins.first, let session = focusedSession else { pendingPair = nil; return }
+    guard Rex.isActive, let front = wins.first, let session = focusedSession else { pendingPair = nil; return }
     if let p = pendingPair, p.0 == front.number, p.1 == session {
       windowSession = windowSession.filter { $0.value != session }
       windowSession[front.number] = session
