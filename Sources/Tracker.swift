@@ -81,28 +81,10 @@ enum Rex {
 final class OverlayWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
-  private var restoreLevel: DispatchWorkItem?
-
-  override func becomeKey() {
-    super.becomeKey()
-    restoreLevel?.cancel()
-    level = .floating
-  }
-
-  override func resignKey() {
-    super.resignKey()
-    // Rex raises its own window after we lose focus. Keep the live page above
-    // it through that handoff so the terminal snapshot can't flash through.
-    let restore = DispatchWorkItem { [weak self] in
-      guard let self, !self.isKeyWindow else { return }
-      self.level = .normal
-    }
-    restoreLevel = restore
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: restore)
-  }
 }
 
 struct RexWindow { let number: Int; let name: String; let bounds: CGRect }
+struct ScreenWindow { let number, layer: Int; let alpha: Double; let bounds: CGRect }
 
 final class Tracker {
   var view: [String: Any]?
@@ -123,6 +105,8 @@ final class Tracker {
       self?.learnWindows()
     }
     Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.tick() }
     startEvents()
   }
 
@@ -172,19 +156,19 @@ final class Tracker {
     return out
   }
 
-  static func rexWindows() -> (rex: [RexWindow], order: [Int]) {
+  static func rexWindows() -> (rex: [RexWindow], order: [ScreenWindow]) {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var rex: [RexWindow] = []
-    var order: [Int] = []
+    var order: [ScreenWindow] = []
     for w in list {
       guard let n = w[kCGWindowNumber as String] as? Int else { continue }
-      order.append(n)
       let owner = w[kCGWindowOwnerName as String] as? String ?? ""
       let layer = w[kCGWindowLayer as String] as? Int ?? 0
+      let frame = (w[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } ?? .zero
+      order.append(ScreenWindow(number: n, layer: layer, alpha: w[kCGWindowAlpha as String] as? Double ?? 1, bounds: frame))
       guard layer == 0, owner == "Rex" || owner.hasPrefix("Rex ") else { continue }
-      guard let bd = w[kCGWindowBounds as String] as? NSDictionary,
-            let r = CGRect(dictionaryRepresentation: bd), r.width > 200, r.height > 200 else { continue }
-      rex.append(RexWindow(number: n, name: w[kCGWindowName as String] as? String ?? "", bounds: r))
+      guard frame.width > 200, frame.height > 200 else { continue }
+      rex.append(RexWindow(number: n, name: w[kCGWindowName as String] as? String ?? "", bounds: frame))
     }
     return (rex, order)
   }
@@ -235,7 +219,9 @@ final class Tracker {
   func tick() {
     let p = panel
     let (rexWins, order) = Tracker.rexWindows()
-    let rexActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
+    let front = NSWorkspace.shared.frontmostApplication
+    let rexActive = front?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
+    let previewActive = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
 
     guard displayed, let v = view, let place = Tracker.placement(of: p.id, in: v) else { hide(p); return }
@@ -259,9 +245,19 @@ final class Tracker {
     if ns != p.lastFrame { p.window.setFrame(ns, display: true); p.lastFrame = ns }
 
     let mine = p.window.windowNumber
-    let iMine = order.firstIndex(of: mine), iRex = order.firstIndex(of: rw.number)
-    let stacked = iMine.map { $0 + 1 == iRex } ?? false
-    if !p.visible || !stacked { p.window.order(.above, relativeTo: rw.number) }
+    let iMine = order.firstIndex { $0.number == mine }, iRex = order.firstIndex { $0.number == rw.number }
+    // Every click in Rex raises its window. At the same level that puts it over
+    // the preview until the next tick, so float unless something covers us.
+    let frame = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    let covered = order.prefix(iRex ?? 0).contains {
+      $0.number != mine && $0.layer == 0 && $0.alpha > 0 && $0.bounds.intersects(frame)
+    }
+    let floating = p.window.isKeyWindow || ((rexActive || previewActive) && !covered)
+    let level: NSWindow.Level = floating ? .floating : .normal
+    let changed = p.window.level != level
+    if changed { p.window.level = level }
+    let stacked = iMine.flatMap { m in iRex.map { floating ? m < $0 : m + 1 == $0 } } ?? false
+    if !p.visible || changed || !stacked { p.window.order(.above, relativeTo: rw.number) }
     p.visible = true
     if p.pendingFocus {
       p.pendingFocus = false
