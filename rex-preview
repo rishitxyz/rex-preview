@@ -64,15 +64,15 @@ def active(directory):
     block = read(directory / "pane").get("block")
     if not block:
         return {}
-    info = inspect(block)
-    if not info or info["block"]["window_id"] != directory.name:
-        return {}
     state = read(directory / (block + ".json"))
     if state.get("block") != block:
         return {}
     try:
         os.kill(state["pid"], 0)
-    except ProcessLookupError:
+    except (KeyError, ProcessLookupError, PermissionError):
+        return {}
+    info = inspect(block)
+    if not info or info["block"]["window_id"] != directory.name:
         return {}
     return state
 
@@ -115,13 +115,14 @@ def run(args):
                                     stdout=subprocess.PIPE, check=True, timeout=12)
             block = json.loads(result.stdout)["block_ids"][0]
             write(registry, {"block": block})
-        deadline = time.monotonic() + 10
+        start = time.monotonic()
+        deadline = start + 10
         while time.monotonic() < deadline:
             status = read(directory / (block + ".json"))
             if status.get("revision") == revision:
                 print(block)
                 return
-            time.sleep(0.1)
+            time.sleep(0.015 if time.monotonic() - start < 0.5 else 0.05)
         raise RuntimeError(f"Preview {block} did not finish loading. Check rex capture -b {block}")
 
 

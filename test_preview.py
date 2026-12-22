@@ -46,6 +46,14 @@ class LauncherTests(unittest.TestCase):
             with patch.dict(preview["active"].__globals__, inspect=lambda _: {"block": {"window_id": "elsewhere"}}):
                 self.assertEqual(preview["active"](directory), {})
 
+    def test_dead_preview_skips_rex_inspect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            preview["write"](directory / "pane", {"block": "b"})
+            preview["write"](directory / "b.json", {"block": "b", "pid": 99999999})
+            with patch.dict(preview["active"].__globals__, inspect=lambda _: self.fail("should not inspect dead pid")):
+                self.assertEqual(preview["active"](directory), {})
+
 
 @unittest.skipUnless(os.getenv("LIVE_REX") == "1", "needs a visible Rex tab")
 class LivePreview(unittest.TestCase):

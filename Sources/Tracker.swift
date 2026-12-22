@@ -7,6 +7,13 @@ struct Insets: Equatable {
   var floatTop = 38.0, floatLeft = 0.0, floatRight = 0.0
 }
 
+struct LayoutKey: Equatable {
+  let frac: CGRect
+  let floating: Bool
+  let insets: Insets
+  let windowNumber: Int
+}
+
 enum RexChrome {
   static let domain = "com.superlogical.rex" as CFString
 
@@ -76,7 +83,7 @@ enum Rex {
     guard let data = run(["api", "call", "session.view", args]) else { return nil }
     return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
   }
-  struct Grid { let columns, rows, cellWidth, cellHeight: Double }
+  struct Grid: Equatable { let columns, rows, cellWidth, cellHeight: Double }
 
   static func size(block: String, session: String) -> (displayed: Bool, grid: Grid?)? {
     guard let data = run(["block", "call", "-s", session, "-b", block, "size"]),
@@ -101,83 +108,264 @@ final class Tracker {
   var view: [String: Any]?
   var displayed = false
   var grid: Rex.Grid?
+  var cachedPlacement: (rect: CGRect, floating: Bool)?
+  var cachedFocused = false
+  var cachedLabel = ""
   var windowSession: [Int: String] = [:]
   var pendingPair: (Int, String)?
   var focusedSession: String?
   var refreshing = false
   var dirty = false
+  var pendingDirtyRefresh: DispatchWorkItem?
   var eventsProcess: Process?
   var insets = RexChrome.read()
 
+  private var rexActive = Rex.isActive
+  private var primaryHeight: CGFloat = 0
+  private var screenScales: [(frame: CGRect, scale: Double)] = []
+  private var tickTimer: DispatchSourceTimer?
+  private var tickIntervalMs = 0
+  private var boostUntil: CFAbsoluteTime = 0
+  private var lastRexBounds = CGRect.zero
+  private var lastLearnAt: CFAbsoluteTime = 0
+  private var lastChromeAt: CFAbsoluteTime = 0
+  private var lastRefreshAt: CFAbsoluteTime = 0
+  private let eventsQueue = DispatchQueue(label: "rex-preview.events")
+  private var eventBuffer = Data()
+
   func start() {
-    Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.tick() }
-    Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-      self?.insets = RexChrome.read()
-      self?.learnWindows()
+    updateScreens()
+    lastChromeAt = CFAbsoluteTimeGetCurrent()
+    boost(for: 1.5)
+
+    let maintenance = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      let now = CFAbsoluteTimeGetCurrent()
+      if self.rexActive {
+        self.insets = RexChrome.read()
+        self.lastChromeAt = now
+        if self.tickIntervalMs == 0 && !self.windowSession.values.contains(panel.session) {
+          self.learnWindows(wins: Tracker.rexWindows().rex)
+        }
+      }
+      let staleLimit: CFAbsoluteTime = (self.eventsProcess?.isRunning == true) ? 10.0 : 2.0
+      if now - self.lastRefreshAt >= staleLimit {
+        self.refresh()
+      }
     }
-    Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
-    NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.tick() }
+    maintenance.tolerance = 0.5
+
+    let ws = NSWorkspace.shared.notificationCenter
+    ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self else { return }
+      self.rexActive = Rex.isActive
+      if self.rexActive {
+        self.insets = RexChrome.read()
+        self.lastChromeAt = CFAbsoluteTimeGetCurrent()
+        if !self.displayed { self.refresh() }
+      }
+      self.boost(for: 1.5)
+      self.tick()
+    }
+    ws.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self else { return }
+      self.rexActive = Rex.isActive
+      self.boost(for: 0.5)
+      self.tick()
+    }
+    NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                           object: nil, queue: .main) { [weak self] _ in
+      guard let self else { return }
+      self.updateScreens()
+      self.boost(for: 1.0)
+      self.tick()
+    }
     startEvents()
+  }
+
+  private func updateScreens() {
+    let screens = NSScreen.screens
+    primaryHeight = screens.first?.frame.height ?? 0
+    screenScales = screens.map { ($0.frame, Double($0.backingScaleFactor)) }
+  }
+
+  func boost(for duration: CFAbsoluteTime = 1.0) {
+    let target = CFAbsoluteTimeGetCurrent() + duration
+    if target > boostUntil { boostUntil = target }
+    setTickInterval(ms: 33)
+  }
+
+  private func setTickInterval(ms: Int) {
+    guard ms != tickIntervalMs else { return }
+    tickIntervalMs = ms
+    tickTimer?.cancel()
+    tickTimer = nil
+    guard ms > 0 else { return }
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    let leeway = max(2, ms / 6)
+    timer.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .milliseconds(leeway))
+    timer.setEventHandler { [weak self] in self?.tick() }
+    timer.resume()
+    tickTimer = timer
   }
 
   func startEvents() {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: rexBin)
-    p.arguments = ["events", "--all", "--json"]
+    p.arguments = ["events", "-s", panel.session, "--json"]
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
+    let targetBlock = panel.id
+    eventsQueue.async { self.eventBuffer.removeAll(keepingCapacity: true) }
     out.fileHandleForReading.readabilityHandler = { [weak self] h in
       let d = h.availableData
-      if d.isEmpty { return }
-      DispatchQueue.main.async { self?.refresh() }
+      if d.isEmpty {
+        h.readabilityHandler = nil
+        return
+      }
+      guard let self else { return }
+      self.eventsQueue.async {
+        self.eventBuffer.append(d)
+        var needsRefresh = false
+        var closed = false
+        var directGrid: Rex.Grid?
+        while let nl = self.eventBuffer.firstIndex(of: 0x0a) {
+          let line = self.eventBuffer[self.eventBuffer.startIndex..<nl]
+          self.eventBuffer.removeSubrange(self.eventBuffer.startIndex...nl)
+          guard !line.isEmpty,
+                let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                obj["type"] as? String == "session_event",
+                let payload = obj["payload"] as? [String: Any],
+                let event = payload["event"] as? [String: Any],
+                let eventType = event["type"] as? String else { continue }
+          switch eventType {
+          case "client_connected", "client_disconnected":
+            continue
+          case "block_closed":
+            let bid = (event["payload"] as? [String: Any])?["block_id"] as? String
+            if bid == targetBlock { closed = true }
+            else { needsRefresh = true }
+          case "block_event":
+            guard let bp = event["payload"] as? [String: Any],
+                  bp["block_id"] as? String == targetBlock,
+                  bp["name"] as? String == "size_changed" else { continue }
+            if let sp = bp["payload"] as? [String: Any],
+               let c = (sp["columns"] as? NSNumber)?.doubleValue,
+               let r = (sp["rows"] as? NSNumber)?.doubleValue,
+               let w = (sp["cell_width_px"] as? NSNumber)?.doubleValue,
+               let h = (sp["cell_height_px"] as? NSNumber)?.doubleValue {
+              directGrid = Rex.Grid(columns: c, rows: r, cellWidth: w, cellHeight: h)
+            }
+            needsRefresh = true
+          default:
+            needsRefresh = true
+          }
+        }
+        if closed {
+          DispatchQueue.main.async { NSApp.terminate(nil) }
+        } else if needsRefresh || directGrid != nil {
+          DispatchQueue.main.async {
+            if let directGrid { self.grid = directGrid }
+            self.boost(for: 1.0)
+            if needsRefresh { self.refresh() }
+          }
+        }
+      }
     }
     p.terminationHandler = { [weak self] _ in
       DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startEvents() }
     }
-    do { try p.run(); eventsProcess = p } catch { log("events failed: \(error)") }
+    do {
+      try p.run()
+      eventsProcess = p
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        self?.refresh()
+      }
+    } catch { log("events failed: \(error)") }
   }
 
   func refresh() {
     if refreshing { dirty = true; return }
+    pendingDirtyRefresh?.cancel()
+    pendingDirtyRefresh = nil
     refreshing = true
+    lastRefreshAt = CFAbsoluteTimeGetCurrent()
     let session = panel.session, id = panel.id
+    let group = DispatchGroup()
+    var next: [String: Any]?
+    var size: (displayed: Bool, grid: Rex.Grid?)?
+
+    group.enter()
     Rex.queue.async {
-      let next = Rex.view(session)
-      let size = Rex.size(block: id, session: session)
-      DispatchQueue.main.async {
-        self.refreshing = false
-        self.displayed = size?.displayed ?? false
-        self.grid = size?.grid
-        self.view = next
-        if let next, !Tracker.allBlockIDs(next).contains(id) { NSApp.terminate(nil) }
-        if self.dirty { self.dirty = false; self.refresh() }
+      next = Rex.view(session)
+      group.leave()
+    }
+    group.enter()
+    Rex.queue.async {
+      size = Rex.size(block: id, session: session)
+      group.leave()
+    }
+    group.notify(queue: .main) { [weak self] in
+      guard let self else { return }
+      self.refreshing = false
+      self.displayed = size?.displayed ?? false
+      self.grid = size?.grid
+      self.view = next
+      if let next {
+        if !Tracker.containsBlock(id, in: next) { NSApp.terminate(nil); return }
+        self.cachedPlacement = Tracker.placement(of: id, in: next)
+        self.cachedFocused = Tracker.focused(in: next) == id
+        self.cachedLabel = next["label"] as? String ?? ""
+      } else {
+        self.cachedPlacement = nil
+        self.cachedFocused = false
+        self.cachedLabel = ""
+      }
+      self.boost(for: 1.0)
+      self.tick()
+      panel.snapshot.update(panel, grid: self.grid)
+      if self.dirty {
+        self.dirty = false
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        self.pendingDirtyRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: work)
+      } else if !self.displayed && self.cachedPlacement != nil && self.pendingDirtyRefresh == nil {
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        self.pendingDirtyRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
       }
     }
   }
 
-  static func allBlockIDs(_ v: [String: Any]) -> [String] {
-    var out: [String] = []
+  static func containsBlock(_ id: String, in v: [String: Any]) -> Bool {
     for w in v["windows"] as? [[String: Any]] ?? [] {
       for l in w["layers"] as? [[String: Any]] ?? [] {
-        for b in l["blocks"] as? [[String: Any]] ?? [] { if let id = b["block_id"] as? String { out.append(id) } }
+        for b in l["blocks"] as? [[String: Any]] ?? [] {
+          if b["block_id"] as? String == id { return true }
+        }
       }
     }
-    return out
+    return false
   }
 
   static func rexWindows() -> (rex: [RexWindow], order: [ScreenWindow]) {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var rex: [RexWindow] = []
     var order: [ScreenWindow] = []
+    order.reserveCapacity(list.count)
     for w in list {
       guard let n = w[kCGWindowNumber as String] as? Int else { continue }
-      let owner = w[kCGWindowOwnerName as String] as? String ?? ""
       let layer = w[kCGWindowLayer as String] as? Int ?? 0
+      let alpha = w[kCGWindowAlpha as String] as? Double ?? 1
+      if layer != 0 || alpha <= 0 {
+        order.append(ScreenWindow(number: n, layer: layer, alpha: alpha, bounds: .zero))
+        continue
+      }
       let frame = (w[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } ?? .zero
-      order.append(ScreenWindow(number: n, layer: layer, alpha: w[kCGWindowAlpha as String] as? Double ?? 1, bounds: frame))
-      guard layer == 0, owner == "Rex" || owner.hasPrefix("Rex ") else { continue }
+      order.append(ScreenWindow(number: n, layer: layer, alpha: alpha, bounds: frame))
+      let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+      guard owner == "Rex" || owner.hasPrefix("Rex ") else { continue }
       guard frame.width > 200, frame.height > 200 else { continue }
       rex.append(RexWindow(number: n, name: w[kCGWindowName as String] as? String ?? "", bounds: frame))
     }
@@ -235,29 +423,62 @@ final class Tracker {
 
   func tick() {
     let p = panel
-    let (rexWins, order) = Tracker.rexWindows()
-    let rexActive = Rex.isActive
-    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    guard displayed, view != nil, let place = cachedPlacement else {
+      hide(p)
+      setTickInterval(ms: 0)
+      return
+    }
 
-    guard displayed, let v = view, let place = Tracker.placement(of: p.id, in: v) else { hide(p); return }
+    let now = CFAbsoluteTimeGetCurrent()
+    rexActive = Rex.isActive
+    let (rexWins, order) = Tracker.rexWindows()
+    if now - lastLearnAt >= 0.2 {
+      lastLearnAt = now
+      learnWindows(wins: rexWins)
+    }
+
     let ins = insets
     let frac = place.rect
-    guard let rw = window(for: p, place, v, rexWins, primaryHeight) else { hide(p); return }
+    guard let rw = window(for: p, place, rexWins) else {
+      hide(p)
+      updateTickCadence(now: now, settling: false)
+      return
+    }
 
-    let key = "\(frac) \(place.floating) \(ins) \(rw.number)"
+    if rw.bounds != lastRexBounds {
+      lastRexBounds = rw.bounds
+      boostUntil = max(boostUntil, now + 1.0)
+    }
+
+    let key = LayoutKey(frac: frac, floating: place.floating, insets: ins, windowNumber: rw.number)
     if key != p.layoutKey {
       p.layoutKey = key
-      p.settleUntil = Date().addingTimeInterval(0.4)
+      p.settleUntil = now + 0.4
+      boostUntil = max(boostUntil, now + 1.2)
       if p.window.isKeyWindow { p.pendingFocus = true }
     }
-    if Date() < p.settleUntil { hide(p); return }
+    if now < p.settleUntil {
+      hide(p)
+      updateTickCadence(now: now, settling: true)
+      return
+    }
     let (body, radius) = Tracker.body(frac, floating: place.floating, in: rw.bounds, ins)
     if let l = p.window.contentView?.layer, l.cornerRadius != CGFloat(radius) { l.cornerRadius = CGFloat(radius) }
-    guard body.width > 20, body.height > 20 else { hide(p); return }
+    guard body.width > 20, body.height > 20 else {
+      hide(p)
+      updateTickCadence(now: now, settling: false)
+      return
+    }
     let x0 = (body.minX).rounded(.up), x1 = (body.maxX).rounded(.down)
     let y0 = (body.minY).rounded(.up), y1 = (body.maxY).rounded(.down)
     let ns = NSRect(x: x0, y: primaryHeight - y1, width: x1 - x0, height: y1 - y0)
-    if ns != p.lastFrame { p.window.setFrame(ns, display: true); p.lastFrame = ns }
+    var geometryChanged = false
+    if ns != p.lastFrame {
+      p.window.setFrame(ns, display: true)
+      p.lastFrame = ns
+      geometryChanged = true
+      boostUntil = max(boostUntil, now + 1.0)
+    }
 
     let mine = p.window.windowNumber
     let iMine = order.firstIndex { $0.number == mine }, iRex = order.firstIndex { $0.number == rw.number }
@@ -273,13 +494,18 @@ final class Tracker {
     if changed { p.window.level = level }
     let stacked = iMine.flatMap { m in iRex.map { floating ? m < $0 : m + 1 == $0 } } ?? false
     if !p.visible || changed || !stacked { p.window.order(.above, relativeTo: rw.number) }
+    let becameVisible = !p.visible
     p.visible = true
+    if becameVisible || geometryChanged {
+      p.publish()
+      p.snapshot.update(p, grid: grid)
+    }
     if p.pendingFocus {
       p.pendingFocus = false
       if rexActive { p.focus() }
     }
 
-    let isFocused = Tracker.focused(in: v) == p.id
+    let isFocused = cachedFocused
     if isFocused && !p.focusedInRex && rexActive {
       p.focus()
     } else if !isFocused && p.focusedInRex && p.window.isKeyWindow && rexActive {
@@ -289,15 +515,25 @@ final class Tracker {
       p.window.order(.above, relativeTo: rw.number)
     }
     p.focusedInRex = isFocused
+    updateTickCadence(now: now, settling: false)
   }
 
-  func learnWindows() {
-    let wins = Tracker.rexWindows().rex
+  private func updateTickCadence(now: CFAbsoluteTime, settling: Bool) {
+    if settling || now < boostUntil {
+      setTickInterval(ms: 33)
+    } else if rexActive {
+      setTickInterval(ms: 125)
+    } else {
+      setTickInterval(ms: 500)
+    }
+  }
+
+  func learnWindows(wins: [RexWindow]) {
     let live = Set(wins.map(\.number))
     windowSession = windowSession.filter { live.contains($0.key) }
     focusedSession = (RexChrome.value("lastFocusedSession") as? Data)
       .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["sessionID"] as? String
-    guard Rex.isActive, let front = wins.first, let session = focusedSession else { pendingPair = nil; return }
+    guard rexActive, let front = wins.first, let session = focusedSession else { pendingPair = nil; return }
     if let p = pendingPair, p.0 == front.number, p.1 == session {
       windowSession = windowSession.filter { $0.value != session }
       windowSession[front.number] = session
@@ -305,8 +541,8 @@ final class Tracker {
     pendingPair = (front.number, session)
   }
 
-  func window(for p: Panel, _ place: (rect: CGRect, floating: Bool), _ v: [String: Any], _ rexWins: [RexWindow], _ primaryHeight: CGFloat) -> RexWindow? {
-    let label = v["label"] as? String ?? ""
+  func window(for p: Panel, _ place: (rect: CGRect, floating: Bool), _ rexWins: [RexWindow]) -> RexWindow? {
+    let label = cachedLabel
     if let w = rexWins.first(where: { !$0.name.isEmpty && ($0.name == label || $0.name.hasSuffix(" - \(label)")) }) { return w }
     if let w = rexWins.first(where: { windowSession[$0.number] == p.session }) { return w }
     guard p.session == focusedSession else { return nil }
@@ -317,7 +553,7 @@ final class Tracker {
     return ranked[1].1 - ranked[0].1 > 2 ? ranked[0].0 : nil
     func score(_ w: RexWindow) -> Double {
       let body = Tracker.body(place.rect, floating: place.floating, in: w.bounds, insets).body
-      let s = Tracker.scale(at: w.bounds, primaryHeight: primaryHeight)
+      let s = scale(at: w.bounds)
       return abs(body.width - g.columns * g.cellWidth / s) + abs(body.height - g.rows * g.cellHeight / s)
     }
   }
@@ -344,12 +580,16 @@ final class Tracker {
     return (CGRect(x: card.minX, y: card.minY + header, width: card.width, height: card.height - header), radius)
   }
 
-  static func scale(at r: CGRect, primaryHeight: CGFloat) -> Double {
+  func scale(at r: CGRect) -> Double {
     let center = NSPoint(x: r.midX, y: primaryHeight - r.midY)
-    return Double(NSScreen.screens.first { $0.frame.contains(center) }?.backingScaleFactor ?? 2)
+    return screenScales.first { $0.frame.contains(center) }?.scale ?? 2
   }
 
   func hide(_ p: Panel) {
-    if p.visible { p.window.orderOut(nil); p.visible = false }
+    if p.visible {
+      p.window.orderOut(nil)
+      p.visible = false
+      p.publish()
+    }
   }
 }
