@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fieldnotes · Demo</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; min-height:100vh; background:#f6f4ed; color:#243e33; font:15px system-ui; display:grid; place-items:center; padding:24px }
+main { width:min(340px,100%) }
+header { display:flex; align-items:center; gap:10px; font-weight:650; letter-spacing:-.5px; font-size:18px }
+svg { width:34px; height:34px }
+h1 { font:normal clamp(32px,8vw,46px) Georgia,serif; letter-spacing:-1.7px; margin:44px 0 8px }
+p { color:#59685d; margin:0 0 24px; line-height:1.5 }
+label { display:block; font-weight:550; font-size:13px; margin:18px 0 7px }
+input, button { font:inherit; border-radius:10px; padding:13px 14px; width:100% }
+input { background:#fffefa; border:1px solid #cbcfc4; color:inherit; min-width:0 }
+:focus-visible { outline:3px solid #ca873f; outline-offset:2px }
+button { cursor:pointer; background:#244b3b; color:white; border:0; margin:24px 0 16px; font-weight:600 }
+button:hover { background:#32634d }
+div { position:relative }
+#password { padding-right:72px }
+#toggle { position:absolute; right:5px; top:5px; width:auto; background:transparent; color:#244b3b; margin:0; font-size:13px; padding:9px }
+output { display:block; text-align:center; font-size:13px; min-height:36px }
+</style>
+<main>
+<header><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#244b3b"/><path d="M9 26Q7 9 27 8Q28 27 9 26" fill="#d9e7b5"/><path d="M8 28L22 14" stroke="#244b3b" stroke-width="2"/></svg>Fieldnotes</header>
+<h1>Welcome back</h1>
+<p>Pick up where you left off.</p>
+<form>
+<label for="email">Email</label><input id="email" type="email" value="demo@example.com" required>
+<label for="password">Password</label>
+<div><input id="password" type="password" value="example" required><button type="button" id="toggle">Show</button></div>
+<button>Sign in →</button>
+<output>Interactive demo · Use sample details only</output>
+</form>
+</main>
+<script>
+const password = document.querySelector('#password');
+const toggle = document.querySelector('#toggle');
+toggle.onclick = () => {
+  const reveal = password.type === 'password';
+  password.type = reveal ? 'text' : 'password';
+  toggle.textContent = reveal ? 'Hide' : 'Show';
+};
+document.querySelector('form').onsubmit = event => {
+  event.preventDefault();
+  document.querySelector('output').textContent = 'Demo complete. Nothing was sent.';
+};
+</script>
+</html>

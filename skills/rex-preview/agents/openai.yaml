@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rex Preview"
+  short_description: "Open interactive HTML designs beside your Rex terminal"
+  default_prompt: "Use $rex-preview to show an interactive preview of this component in Rex."

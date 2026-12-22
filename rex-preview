@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Preview a self-contained HTML document in the current Rex tab."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+HELPER = ROOT / "build/Preview"
+CACHE = Path.home() / "Library/Caches/rex-preview"
+
+
+def rex(*args):
+    result = subprocess.run(["rex", *args, "--json"], capture_output=True, text=True, timeout=12)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Rex command failed")
+    return json.loads(result.stdout)
+
+
+def inspect(block=None):
+    try:
+        return rex("block", "inspect", *([block] if block else []))
+    except RuntimeError as error:
+        if block and f'block target "{block}" not found' in str(error):
+            return None
+        raise
+
+
+def target():
+    info = inspect(os.environ.get("REX_BLOCK"))
+    if info is None:
+        print("rex-preview: previous pane closed, using the focused pane.", file=sys.stderr)
+        info = inspect()
+    return info["session_id"], info["block"]
+
+
+def read(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def write(path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data))
+    temporary.replace(path)
+
+
+def validate(path):
+    if path.suffix.lower() not in (".html", ".htm") or not path.is_file():
+        raise ValueError("Choose a regular .html or .htm file.")
+    path.read_text(encoding="utf-8")
+    return str(path.absolute())
+
+
+def active(directory):
+    block = read(directory / "pane").get("block")
+    if not block:
+        return {}
+    info = inspect(block)
+    if not info or info["block"]["window_id"] != directory.name:
+        return {}
+    state = read(directory / (block + ".json"))
+    if state.get("block") != block:
+        return {}
+    try:
+        os.kill(state["pid"], 0)
+    except ProcessLookupError:
+        return {}
+    return state
+
+
+def run(args):
+    if args.command == "list":
+        previews = [active(path.parent) for path in CACHE.glob("window:*/pane")]
+        print(json.dumps([item for item in previews if item], indent=2))
+        return
+    path = validate(args.file) if args.command == "open" else None
+    session, anchor = target()
+    window = anchor["window_id"]
+    directory = CACHE / window
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = directory / "pane"
+        state = active(directory)
+        block = state.get("block")
+        if not block and not path:
+            raise RuntimeError("No preview in this tab.")
+        if args.command == "close":
+            subprocess.run(["rex", "block", "close", block], check=True, timeout=12)
+            registry.unlink()
+            (directory / "request").unlink(missing_ok=True)
+            return
+        if args.command == "status":
+            print(json.dumps(state, indent=2))
+            return
+        if not HELPER.exists():
+            subprocess.run(["make", "-C", str(ROOT)], stdout=sys.stderr, check=True)
+        if path is None:
+            path = read(directory / "request")["path"]
+        revision = uuid.uuid4().hex
+        write(directory / "request", {"path": path, "revision": revision})
+        if not block:
+            result = subprocess.run(["rex", "split", "--json", "--focus=false", "--split=right",
+                                     "--shell=none", "--label", "Preview", "-b", anchor["block_id"],
+                                     "--", str(HELPER), shutil.which("rex"), session, str(directory)],
+                                    stdout=subprocess.PIPE, check=True, timeout=12)
+            block = json.loads(result.stdout)["block_ids"][0]
+            write(registry, {"block": block})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status = read(directory / (block + ".json"))
+            if status.get("revision") == revision:
+                print(block)
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f"Preview {block} did not finish loading. Check rex capture -b {block}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("open").add_argument("file", type=Path)
+    for action in ("reload", "status", "close", "list"):
+        commands.add_parser(action)
+    try:
+        run(parser.parse_args())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"rex-preview: {error}")
+
+
+if __name__ == "__main__":
+    main()
