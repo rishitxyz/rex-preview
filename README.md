@@ -2,7 +2,7 @@
 
 Preview interactive HTML beside your terminal in [Rex](https://www.superlogical.com/rex) on macOS. Each tab reuses one WebKit pane. Save the file to reload it.
 
-![A Rex tab with the example's HTML in a terminal on the left and the live sign-in form it renders on the right](docs/screenshot.png)
+![Claude Code in a Rex pane, asked for an interactive pricing card preview, with the live card open in the pane on its right](docs/screenshot.png)
 
 ## Try it
 
