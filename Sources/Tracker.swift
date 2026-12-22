@@ -81,6 +81,25 @@ enum Rex {
 final class OverlayWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
+  private var restoreLevel: DispatchWorkItem?
+
+  override func becomeKey() {
+    super.becomeKey()
+    restoreLevel?.cancel()
+    level = .floating
+  }
+
+  override func resignKey() {
+    super.resignKey()
+    // Rex raises its own window after we lose focus. Keep the live page above
+    // it through that handoff so the terminal snapshot can't flash through.
+    let restore = DispatchWorkItem { [weak self] in
+      guard let self, !self.isKeyWindow else { return }
+      self.level = .normal
+    }
+    restoreLevel = restore
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: restore)
+  }
 }
 
 struct RexWindow { let number: Int; let name: String; let bounds: CGRect }

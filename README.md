@@ -17,6 +17,8 @@ Edit the example or open your own file with `./rex-preview open design.html`. Ru
 
 Use trusted, self-contained HTML with inline CSS, JavaScript, and embedded images. Dev server URLs and external assets aren't supported.
 
+Rex window screenshots show a still of the preview. The helper sends this image to the terminal after loads, resizes, and interactions. To capture the exact animation frame, use Shift-Command-4 and drag over the window.
+
 ## Use with Codex or Claude Code
 
 From the repo, link the launcher and the [shared skill](skills/rex-preview/SKILL.md) for your agent. Keep the checkout in place.

@@ -30,6 +30,7 @@ final class Panel: NSObject, WKNavigationDelegate {
   var settleUntil = Date.distantPast
   var focusedInRex = false
   var pendingFocus = false
+  let snapshot = TerminalSnapshot()
   var loaded = 0
   var current: Request?
   var modified: Date?
@@ -88,6 +89,7 @@ final class Panel: NSObject, WKNavigationDelegate {
   func webView(_ webView: WKWebView, didFinish finished: WKNavigation!) {
     guard finished === navigation else { return }
     loaded += 1
+    snapshot.schedule()
     navigation = nil
     publish()
   }
@@ -106,6 +108,7 @@ final class Panel: NSObject, WKNavigationDelegate {
     if error == nil && (navigation != nil || loaded == 0) { return }
     var state: [String: Any] = ["block": id, "pid": ProcessInfo.processInfo.processIdentifier, "path": current?.path ?? "",
       "revision": current?.revision ?? "", "loads": loaded, "visible": visible,
+      "snapshotLoad": snapshot.renderedLoad,
       "width": Int(lastFrame.width), "height": Int(lastFrame.height)]
     state["error"] = error
     guard let bytes = try? JSONSerialization.data(withJSONObject: state, options: .sortedKeys),
@@ -127,6 +130,11 @@ panel.checkFile()
 Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in
   panel.checkFile()
   panel.publish()
+  panel.snapshot.update(panel, grid: tracker.grid)
+}
+NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyUp, .scrollWheel]) { event in
+  panel.snapshot.schedule()
+  return event
 }
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
   guard event.modifierFlags.contains(.command) else { return event }

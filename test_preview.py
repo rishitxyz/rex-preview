@@ -76,12 +76,16 @@ class LivePreview(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 after = status()
                 while time.monotonic() < deadline:
-                    if after["loads"] > before["loads"] and after["visible"]:
+                    if (after["loads"] > before["loads"] and after["visible"]
+                            and after["snapshotLoad"] == after["loads"]):
                         break
                     time.sleep(0.2)
                     after = status()
                 self.assertGreater(after["loads"], before["loads"])
                 self.assertTrue(after["visible"])
+                self.assertEqual(after["snapshotLoad"], after["loads"])
+                subprocess.run(["swift", ROOT / "Tests/Focus.swift", str(after["pid"]),
+                                block, anchor["block_id"]], check=True, env=env, timeout=20)
                 self.assertEqual(run("reload"), block)
                 self.assertGreater(status()["loads"], after["loads"])
                 self.assertIn(block, [item["block"] for item in json.loads(run("list"))])
