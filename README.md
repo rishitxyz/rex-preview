@@ -2,6 +2,8 @@
 
 Preview interactive HTML beside your terminal in [Rex](https://www.superlogical.com/rex) on macOS. Each tab reuses one WebKit pane. Save the file to reload it.
 
+![A Rex tab with the example's HTML in a terminal on the left and the live sign-in form it renders on the right](docs/screenshot.png)
+
 ## Try it
 
 You'll need the Rex CLI, Python 3.9 or later, and Xcode Command Line Tools. Run these commands in Rex.
